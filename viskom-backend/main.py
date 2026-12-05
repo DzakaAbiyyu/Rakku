@@ -27,7 +27,6 @@ from preprocess import (
 
 BASE_DIR = Path(__file__).resolve().parent
 PRODUCT_MODEL_PATH = BASE_DIR / "best_sku110k_yolo11s_960.pt"
-SHELF_POSE_MODEL_PATH = BASE_DIR / "best_shelf_quad_yolo11n.pt"
 RAKTEST_DIR = BASE_DIR.parents[1] / "raktest"
 
 MODEL_LABEL = "YOLO11s-SKU110K@960"
@@ -65,6 +64,22 @@ STORE_PRESETS = [
         "angle_note": "Lampu plafon terang namun baris botol paling bawah tertutup bayangan.",
         "filename": "WhatsApp Image 2026-11-25 at 7.42.47 AM.jpeg",
     },
+    {
+        "id": "cam-04",
+        "code": "CAM-04",
+        "name": "Gondola Snack & Roti",
+        "scenario": "Multi-Bay 2 Gondola",
+        "angle_note": "Dua unit gondola berdampingan dengan ukuran kemasan berbeda (snack besar & roti).",
+        "filename": "WhatsApp Image 2026-11-25 at 7.42.45 AM.jpeg",
+    },
+    {
+        "id": "cam-05",
+        "code": "CAM-05",
+        "name": "Rak Perawatan Bayi",
+        "scenario": "Banyak Label Promo",
+        "angle_note": "Kemiringan ringan dengan deretan label promo gantung di sepanjang rel rak.",
+        "filename": "WhatsApp Image 2026-11-25 at 7.42.46 AM (1).jpeg",
+    },
 ]
 
 app = FastAPI(title="Rakku CCTV Shelf Intelligence API")
@@ -76,7 +91,6 @@ app.add_middleware(
 )
 
 product_model = YOLO(str(PRODUCT_MODEL_PATH))
-shelf_pose_model = YOLO(str(SHELF_POSE_MODEL_PATH)) if SHELF_POSE_MODEL_PATH.exists() else None
 
 
 @app.get("/")
@@ -84,7 +98,7 @@ def read_root():
     return {
         "message": "Rakku API aktif",
         "model": MODEL_LABEL,
-        "shelf_pose_model": SHELF_POSE_MODEL_PATH.name if shelf_pose_model else "hybrid-lsd-ransac (fallback)",
+        "shelf_geometry": "hybrid-lsd-ransac + coordinate-space-homography",
     }
 
 
@@ -116,30 +130,6 @@ def get_preset_image(preset_id: str):
     if not img_path.exists():
         raise HTTPException(status_code=404, detail="File citra preset tidak tersedia")
     return FileResponse(img_path, media_type="image/jpeg")
-
-
-def _detect_quad_with_pose_model(proc_bgr: np.ndarray) -> tuple[np.ndarray | None, list[dict]]:
-    if shelf_pose_model is None:
-        return None, []
-    res = shelf_pose_model(proc_bgr, imgsz=640, conf=0.35, verbose=False)[0]
-    if res.keypoints is None or len(res.keypoints) == 0:
-        return None, []
-
-    kpts_all = res.keypoints.xy.cpu().numpy()
-    boxes_xyxy = res.boxes.xyxy.cpu().numpy()
-    areas = (boxes_xyxy[:, 2] - boxes_xyxy[:, 0]) * (boxes_xyxy[:, 3] - boxes_xyxy[:, 1])
-    order = np.argsort(areas)[::-1]
-
-    bays: list[dict] = []
-    primary = None
-    for rank, idx in enumerate(order, start=1):
-        pts = kpts_all[idx]
-        if pts.shape[0] >= 4 and float(cv2.contourArea(pts[:4].astype(np.float32))) > 2500.0:
-            q = order_quad_points(pts[:4])
-            bays.append({"id": rank, "label": f"Rak {rank} (AI Pose)", "quad": q.tolist()})
-            if primary is None:
-                primary = q
-    return primary, bays
 
 
 def _project_boxes_to_metric_space(
@@ -177,7 +167,7 @@ def _project_boxes_to_metric_space(
         in_roi = (
             (anchors_r[:, 0] >= -0.04 * rect_w)
             & (anchors_r[:, 0] <= 1.04 * rect_w)
-            & (anchors_r[:, 1] >= -0.06 * rect_h)
+            & (anchors_r[:, 1] >= 0.0)
             & (anchors_r[:, 1] <= 1.04 * rect_h)
         )
         boxes = boxes[in_roi]
@@ -199,7 +189,7 @@ def _project_boxes_to_metric_space(
     return boxes[keep], rect_boxes[keep], tags_filtered
 
 
-def _cluster_metric_rows(rect_boxes: np.ndarray) -> list[np.ndarray]:
+def _cluster_metric_rows(rect_boxes: np.ndarray, rect_w: int) -> list[np.ndarray]:
     """Cluster rows in Metric 2D Shelf Space using shelf-standing base line (y_base)."""
     if len(rect_boxes) == 0:
         return []
@@ -220,7 +210,17 @@ def _cluster_metric_rows(rect_boxes: np.ndarray) -> list[np.ndarray]:
             current.append(idx_i)
     groups.append(current)
 
-    valid = [g for g in groups if len(g) >= MIN_ROW_PRODUCTS]
+    def _is_valid_row(g: list[int]) -> bool:
+        if len(g) >= MIN_ROW_PRODUCTS:
+            return True
+        if len(g) == 2:
+            rb = rect_boxes[g]
+            w_sum = float(np.sum(np.maximum(0.0, rb[:, 2] - rb[:, 0])))
+            h_med = float(np.median(rb[:, 3] - rb[:, 1]))
+            return w_sum >= 0.42 * rect_w and h_med >= 0.55 * med_h
+        return False
+
+    valid = [g for g in groups if _is_valid_row(g)]
     if not valid:
         valid = groups
 
@@ -249,9 +249,42 @@ def analyze_metric_shelf(
 ) -> tuple[list[dict], list[dict]]:
     """Compute per-row occupancy and empty gaps in Metric 2D Shelf Space, then map back via H_inv."""
     if len(rect_boxes) == 0:
-        return [], []
+        # Fully empty shelf: synthesize empty rows directly from physical Sobel-Y rail peaks
+        if len(rail_peaks_norm) < 2:
+            return [], []
+        usable_x1, usable_x2 = 0.03 * rect_w, 0.97 * rect_w
+        est_slots = max(1, int(round((usable_x2 - usable_x1) / max(0.14 * rect_w, 40.0))))
+        rows_empty: list[dict] = []
+        gaps_empty: list[dict] = []
+        rails_y = sorted(p * rect_h for p in rail_peaks_norm)
+        for row_num, (ry1, ry2) in enumerate(zip(rails_y[:-1], rails_y[1:]), start=1):
+            if ry2 - ry1 < 0.08 * rect_h:
+                continue
+            r_rect = [round(usable_x1, 1), round(ry1 + 4.0, 1), round(usable_x2, 1), round(ry2 - 4.0, 1)]
+            r_poly = rect_box_to_camera_poly(r_rect, h_inv, sx, sy)
+            p_np = np.array(r_poly, dtype=np.float32)
+            c_bbox = [
+                round(float(p_np[:, 0].min()), 1),
+                round(float(p_np[:, 1].min()), 1),
+                round(float(p_np[:, 0].max()), 1),
+                round(float(p_np[:, 1].max()), 1),
+            ]
+            gaps_empty.append({"row": len(rows_empty) + 1, "slots": est_slots, "bbox": c_bbox, "poly": r_poly, "rect_bbox": r_rect})
+            rows_empty.append(
+                {
+                    "id": len(rows_empty) + 1,
+                    "products": 0,
+                    "gap": est_slots,
+                    "coverage_percent": 0.0,
+                    "fill_percent": 0.0,
+                    "bbox": c_bbox,
+                    "poly": r_poly,
+                    "rect_bbox": r_rect,
+                }
+            )
+        return rows_empty, gaps_empty
 
-    row_indices_list = _cluster_metric_rows(rect_boxes)
+    row_indices_list = _cluster_metric_rows(rect_boxes, rect_w)
     med_prod_w = max(float(np.median(rect_boxes[:, 2] - rect_boxes[:, 0])), 12.0)
     med_prod_h = max(float(np.median(rect_boxes[:, 3] - rect_boxes[:, 1])), 16.0)
 
@@ -422,21 +455,14 @@ def process(
         detected_deg = 0.0
         candidate_bays_proc = [{"id": 1, "label": "Zona Kalibrasi Manual", "quad": quad_proc.tolist()}]
     else:
-        pose_quad, pose_bays = _detect_quad_with_pose_model(proc_bgr)
-        if pose_quad is not None:
-            quad_proc = pose_quad
-            quad_source = "yolo11n_pose"
-            detected_deg = 0.0
-            candidate_bays_proc = pose_bays
-        else:
-            # Fast coarse pass to isolate foreground shelf bay from background aisles before ROI crop
-            coarse_res = product_model(proc_bgr, imgsz=640, conf=0.26, iou=IOU, max_det=MAX_DET, verbose=False)[0]
-            coarse_boxes = (
-                coarse_res.boxes.xyxy.cpu().numpy() if len(coarse_res.boxes) else np.empty((0, 4), dtype=np.float32)
-            )
-            quad_proc, detected_deg, quad_source, candidate_bays_proc = detect_shelf_bays_classical(
-                proc_bgr, coarse_boxes
-            )
+        # Fast coarse pass to isolate foreground shelf bay from background aisles before ROI crop
+        coarse_res = product_model(proc_bgr, imgsz=640, conf=0.26, iou=IOU, max_det=MAX_DET, verbose=False)[0]
+        coarse_boxes = (
+            coarse_res.boxes.xyxy.cpu().numpy() if len(coarse_res.boxes) else np.empty((0, 4), dtype=np.float32)
+        )
+        quad_proc, detected_deg, quad_source, candidate_bays_proc = detect_shelf_bays_classical(
+            proc_bgr, coarse_boxes
+        )
 
     enhanced_bgr, enh_meta = enhance_with_roi_stats(
         proc_bgr,

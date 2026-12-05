@@ -91,6 +91,31 @@ interface AnalyzeResult {
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
 const CORNER_LABELS = ['TL (Kiri-Atas)', 'TR (Kanan-Atas)', 'BR (Kanan-Bawah)', 'BL (Kiri-Bawah)'];
 const CORNER_SHORT = ['TL', 'TR', 'BR', 'BL'];
+const QUAD_STORAGE_PREFIX = 'rakku_quad_v1:';
+
+function loadSavedQuad(presetId: string): Point2D[] | null {
+  try {
+    const raw = window.localStorage.getItem(`${QUAD_STORAGE_PREFIX}${presetId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length === 4 && parsed.every((p) => Array.isArray(p) && p.length === 2)) {
+      return parsed as Point2D[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function savePresetQuad(presetId: string | null, quad: Point2D[] | null): void {
+  if (!presetId) return;
+  try {
+    if (quad) window.localStorage.setItem(`${QUAD_STORAGE_PREFIX}${presetId}`, JSON.stringify(quad));
+    else window.localStorage.removeItem(`${QUAD_STORAGE_PREFIX}${presetId}`);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export default function DashboardClient() {
   const [presets, setPresets] = useState<PresetCamera[]>([]);
@@ -174,7 +199,7 @@ export default function DashboardClient() {
       const targetFile = opts?.file !== undefined ? opts.file : uploadedFile;
 
       if (!targetPreset && !targetFile) {
-        setError('Pilih salah satu kamera toko (CAM-01 s.d. CAM-03) atau unggah foto rak terlebih dahulu.');
+        setError('Pilih salah satu kamera toko (CAM-01 s.d. CAM-05) atau unggah foto rak terlebih dahulu.');
         return;
       }
 
@@ -237,7 +262,8 @@ export default function DashboardClient() {
     setActiveBayId(1);
     setCalibrating(false);
     setViewStage('camera');
-    void runAnalysis({ presetId: preset.id, file: null, customQuad: null });
+    const savedQuad = loadSavedQuad(preset.id);
+    void runAnalysis({ presetId: preset.id, file: null, customQuad: savedQuad });
   };
 
   const handleFilePicked = (e: ChangeEvent<HTMLInputElement>) => {
@@ -539,6 +565,7 @@ export default function DashboardClient() {
                     type="button"
                     onClick={() => {
                       setCalibrating(false);
+                      savePresetQuad(activePresetId, draftQuad);
                       void runAnalysis({ customQuad: draftQuad });
                     }}
                     disabled={loading}
@@ -550,6 +577,7 @@ export default function DashboardClient() {
                     type="button"
                     onClick={() => {
                       setCalibrating(false);
+                      savePresetQuad(activePresetId, null);
                       void runAnalysis({ customQuad: null });
                     }}
                     disabled={loading}
@@ -1132,7 +1160,10 @@ export default function DashboardClient() {
 
               <button
                 type="button"
-                onClick={() => void runAnalysis()}
+                onClick={() => {
+                  const savedQuad = activePresetId ? loadSavedQuad(activePresetId) : null;
+                  void runAnalysis({ customQuad: savedQuad });
+                }}
                 disabled={loading || (!activePresetId && !uploadedFile)}
                 className="w-full min-h-[46px] px-4 py-2.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--accent-fg)] text-xs font-extrabold transition-colors cursor-pointer"
               >

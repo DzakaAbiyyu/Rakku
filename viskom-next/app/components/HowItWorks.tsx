@@ -4,7 +4,7 @@ export default function HowItWorks() {
       code: '01',
       title: 'Isolasi Poligon 4 Sudut Rak',
       detail:
-        'Sistem memisahkan bidang rak utama dari lantai keramik, keranjang gantung samping, dan rak lorong belakang menggunakan detektor sudut rak (YOLO11n-pose / LSD-RANSAC lokal) atau kalibrasi 4 titik.',
+        'Sistem memisahkan bidang rak utama dari lantai keramik, keranjang gantung samping, dan rak lorong belakang menggunakan klasterisasi produk foreground + estimasi sudut LSD-RANSAC atau kalibrasi 4 titik.',
       spec: 'Output: koordinat [TL, TR, BR, BL]',
     },
     {

@@ -37,12 +37,13 @@ def resize_max_side(bgr: np.ndarray, max_side: int = DEFAULT_MAX_SIDE) -> tuple[
 
 
 def order_quad_points(pts: np.ndarray) -> np.ndarray:
-    """Order 4 points clockwise as [TL, TR, BR, BL]."""
+    """Order 4 points clockwise as [TL, TR, BR, BL] without swapping on steep tilt."""
     arr = np.asarray(pts, dtype=np.float32).reshape(4, 2)
-    y_order = arr[np.argsort(arr[:, 1])]
-    top2 = y_order[:2][np.argsort(y_order[:2, 0])]
-    bot2 = y_order[2:][np.argsort(y_order[2:, 0])]
-    return np.array([top2[0], top2[1], bot2[1], bot2[0]], dtype=np.float32)
+    center = arr.mean(axis=0)
+    angles = np.arctan2(arr[:, 1] - center[1], arr[:, 0] - center[0])
+    cw = arr[np.argsort(angles)]
+    tl_idx = int(np.argmin(cw[:, 0] + cw[:, 1]))
+    return np.roll(cw, -tl_idx, axis=0).astype(np.float32)
 
 
 def apply_clahe_bgr(
@@ -222,6 +223,8 @@ def _fit_quad_inside_roi(
     roi_box: tuple[float, float, float, float],
     img_w: int,
     img_h: int,
+    b_boxes: np.ndarray | None = None,
+    pad_xy: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[np.ndarray, float, str]:
     rx1, ry1, rx2, ry2 = roi_box
     rw = max(rx2 - rx1, 64.0)
@@ -271,10 +274,10 @@ def _fit_quad_inside_roi(
         if v_mask.sum() >= 3 and v_ratio >= 0.32:
             a_v, b_v = av_cand, bv_cand
 
-    m_t = a_h * ((ry1 - yc) / rh) + b_h
-    m_b = a_h * ((ry2 - yc) / rh) + b_h
-    k_l = a_v * ((rx1 - xc) / rw) + b_v
-    k_r = a_v * ((rx2 - xc) / rw) + b_v
+    m_t = float(np.clip(a_h * ((ry1 - yc) / rh) + b_h, -0.70, 0.70))
+    m_b = float(np.clip(a_h * ((ry2 - yc) / rh) + b_h, -0.70, 0.70))
+    k_l = float(np.clip(a_v * ((rx1 - xc) / rw) + b_v, -0.45, 0.45))
+    k_r = float(np.clip(a_v * ((rx2 - xc) / rw) + b_v, -0.45, 0.45))
 
     max_deg = float(
         max(
@@ -285,19 +288,41 @@ def _fit_quad_inside_roi(
         )
     )
 
-    tl = _intersect_hv(ry1, m_t, rx1, k_l, xc, yc)
-    tr = _intersect_hv(ry1, m_t, rx2, k_r, xc, yc)
-    br = _intersect_hv(ry2, m_b, rx2, k_r, xc, yc)
-    bl = _intersect_hv(ry2, m_b, rx1, k_l, xc, yc)
+    # Anchor top/bottom/left/right lines to the tight tilted product envelope (prevents floor/ceiling overshoot)
+    if b_boxes is not None and len(b_boxes) >= 3:
+        bx_c = 0.5 * (b_boxes[:, 0] + b_boxes[:, 2])
+        by_c = 0.5 * (b_boxes[:, 1] + b_boxes[:, 3])
+        px, py = pad_xy
+        y_top_c = float(np.min(b_boxes[:, 1] - m_t * (bx_c - xc))) - py
+        y_bot_c = float(np.max(b_boxes[:, 3] - m_b * (bx_c - xc))) + py
+        x_left_c = float(np.min(b_boxes[:, 0] - k_l * (by_c - yc))) - px
+        x_right_c = float(np.max(b_boxes[:, 2] - k_r * (by_c - yc))) + px
+    else:
+        y_top_c, y_bot_c = ry1, ry2
+        x_left_c, x_right_c = rx1, rx2
+
+    tl = _intersect_hv(y_top_c, m_t, x_left_c, k_l, xc, yc)
+    tr = _intersect_hv(y_top_c, m_t, x_right_c, k_r, xc, yc)
+    br = _intersect_hv(y_bot_c, m_b, x_right_c, k_r, xc, yc)
+    bl = _intersect_hv(y_bot_c, m_b, x_left_c, k_l, xc, yc)
     if any(p is None for p in (tl, tr, br, bl)):
         return default_quad, 0.0, "roi_axis_box"
 
-    quad = order_quad_points(np.array([tl, tr, br, bl], dtype=np.float32))
+    # Keep exact topological [TL, TR, BR, BL] order from intersections (never scramble on steep tilt)
+    quad = np.array([tl, tr, br, bl], dtype=np.float32)
     quad[:, 0] = np.clip(quad[:, 0], 0.0, float(img_w))
     quad[:, 1] = np.clip(quad[:, 1], 0.0, float(img_h))
 
+    edge_lens = [
+        float(np.hypot(quad[(i + 1) % 4, 0] - quad[i, 0], quad[(i + 1) % 4, 1] - quad[i, 1]))
+        for i in range(4)
+    ]
     area = float(cv2.contourArea(quad))
-    if area < 0.12 * rw * rh:
+    if (
+        not cv2.isContourConvex(np.round(quad).astype(np.int32))
+        or area < 0.15 * rw * rh
+        or min(edge_lens) < 0.22 * min(rw, rh)
+    ):
         return default_quad, 0.0, "roi_axis_box"
 
     return quad, round(max_deg, 1), "hybrid_lsd_ransac"
@@ -406,13 +431,20 @@ def detect_shelf_bays_classical(
     )
     main_fg = fg[clusters[0]]
 
-    # Trim isolated side-basket outliers (e.g., narrow wire rack hanging off the left/right steel post)
-    if len(main_fg) >= 10:
-        cx = 0.5 * (main_fg[:, 0] + main_fg[:, 2])
-        x_lo, x_hi = float(np.percentile(cx, 8)), float(np.percentile(cx, 92))
-        core_mask = (main_fg[:, 2] >= x_lo - 1.2 * med_w) & (main_fg[:, 0] <= x_hi + 1.2 * med_w)
-        if int(core_mask.sum()) >= int(0.82 * len(main_fg)):
-            main_fg = main_fg[core_mask]
+    # Trim isolated side-basket outliers (lone fringe box with zero horizontal overlap with main shelf)
+    if len(main_fg) >= 8:
+        for _ in range(2):
+            if len(main_fg) < 8:
+                break
+            r_order = np.argsort(main_fg[:, 2])
+            if float(main_fg[r_order[-1], 0]) > float(main_fg[r_order[-2], 2]):
+                main_fg = np.delete(main_fg, r_order[-1], axis=0)
+                continue
+            l_order = np.argsort(main_fg[:, 0])
+            if float(main_fg[l_order[0], 2]) < float(main_fg[l_order[1], 0]):
+                main_fg = np.delete(main_fg, l_order[0], axis=0)
+                continue
+            break
 
     bay_groups = _split_bays_by_vertical_posts(main_fg, segs, w, h)
     candidate_bays: list[dict] = []
@@ -429,7 +461,7 @@ def detect_shelf_bays_classical(
             min(float(w), float(b_boxes[:, 2].max()) + pad_x),
             min(float(h), float(b_boxes[:, 3].max()) + pad_y),
         )
-        q, deg, src = _fit_quad_inside_roi(segs, roi, w, h)
+        q, deg, src = _fit_quad_inside_roi(segs, roi, w, h, b_boxes=b_boxes, pad_xy=(pad_x, pad_y))
         candidate_bays.append({"id": idx, "label": f"Rak {idx}: {label}", "quad": q.tolist()})
         if primary_quad is None:
             primary_quad, primary_deg, primary_src = q, deg, src
